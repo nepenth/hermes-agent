@@ -15,14 +15,18 @@ import os
 import re
 import sys
 import threading
+import time
 import uuid
 from collections import namedtuple
 from functools import partial
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+import hermes_constants
 from hermes_dir_acl import make_user_dir
 
+from agent import runtime_scope as _runtime_scope
 from agent.image_eviction_policy import image_dimensions_from_bytes
+from hermes_cli import config as _hermes_config
 from tools.computer_use.backend import ActionResult, CaptureResult, ComputerUseBackend, UIElement
 
 logger = logging.getLogger(__name__)
@@ -84,6 +88,12 @@ _backends: dict[str, ComputerUseBackend] = {}
 _backend_call_locks: dict[str, threading.RLock] = {}
 _backend_permission_modes: dict[str, str] = {}
 _backend_displays: dict[str, str] = {}  # DISPLAY the cached backend was spawned against (Bot Desktop rebind)
+_backend_last_used: dict[str, float] = {}      # time.monotonic() of install or last completed call
+_backend_idle_limits: dict[str, float] = {}    # seconds, read from computer_use.idle_release_seconds at install; <=0 disables
+_backend_homes: dict[str, Optional[str]] = {}  # installing call's profile home override; stop() runs under it
+_IDLE_RELEASE_DEFAULT_SECONDS = 900
+_IDLE_SWEEP_INTERVAL_SECONDS = 60.0
+_idle_reaper_thread: Optional[threading.Thread] = None
 # Approval grants live in the shared store (``approval.gate``: session set + permanent allowlist), keyed by the
 # gate's session key, so a computer_use "always" is one allowlist entry like any terminal pattern. Only the
 # once-per-session escalation warning is tracked here.
@@ -165,11 +175,16 @@ def _install_backend(sid: str, backend: ComputerUseBackend, permission_mode: str
     _backends[sid], _backend_permission_modes[sid] = backend, permission_mode
     _backend_displays[sid] = desktop_identity()
     _backend_call_locks[sid] = threading.RLock()
+    _backend_last_used[sid] = time.monotonic()
+    _backend_idle_limits[sid] = _idle_release_seconds()
+    _backend_homes[sid] = hermes_constants.get_hermes_home_override()
+    _ensure_idle_reaper()
     return backend
 
 def _detach_locked(sid: str) -> tuple[Optional[ComputerUseBackend], Optional[threading.RLock]]:
     """Remove one session's cache entries. Caller holds ``_backend_lock``."""
     _backend_permission_modes.pop(sid, None), _backend_displays.pop(sid, None)
+    _backend_last_used.pop(sid, None), _backend_idle_limits.pop(sid, None), _backend_homes.pop(sid, None)
     backend, call_lock = _backends.pop(sid, None), _backend_call_locks.pop(sid, None)
     return backend, call_lock
 
@@ -237,7 +252,12 @@ def _backend_for_call(session_id: str = "") -> Iterator[ComputerUseBackend]:
                 if (_backend_permission_modes.get(sid) != _cua_permission_mode(str(session_id or ""))
                         or backend_display_stale(_backend_displays.get(sid, ""), desktop_identity())):
                     continue
-            yield backend
+            try:
+                yield backend
+            finally:
+                with _backend_lock:
+                    if _backends.get(sid) is backend:  # the idle countdown starts when the call ends
+                        _backend_last_used[sid] = time.monotonic()
             return
 
 
@@ -255,6 +275,102 @@ def release_computer_use_session(session_id: str) -> bool:
                   lambda e: logger.debug("computer_use backend release failed for session %s", sid, exc_info=True))
     return True
 
+
+def _idle_release_seconds() -> float:
+    """``computer_use.idle_release_seconds`` (default 900); 0 or negative disables the reaper. Unreadable
+    config keeps the default: an idle driver is never worth keeping because config failed to load."""
+    try:
+        raw = ((_hermes_config.load_config_readonly() or {}).get("computer_use") or {}).get(
+            "idle_release_seconds", _IDLE_RELEASE_DEFAULT_SECONDS)
+        return float(raw)
+    except (ImportError, OSError, ValueError, TypeError, AttributeError):  # keep the default on a bad config
+        return float(_IDLE_RELEASE_DEFAULT_SECONDS)
+
+
+def _stop_in_profile(sid: str, backend: ComputerUseBackend, home: Optional[str]) -> None:
+    """Stop a detached backend under its owning profile. If profile binding fails, still stop it unbound."""
+    def on_error(e: Exception) -> None:
+        logger.debug("computer_use idle release failed for %s", sid, exc_info=True)
+
+    stopped = False
+    try:
+        with _runtime_scope.bind_profile_scope(home, hydrate_secrets=False) if home is not None else contextlib.nullcontext():
+            _stop_backend(backend, None, on_error)
+            stopped = True
+    except Exception:
+        logger.warning(
+            "computer_use: profile %s scope failed while releasing session %s's backend",
+            home, sid, exc_info=True,
+        )
+    if not stopped:
+        _stop_backend(backend, None, on_error)
+
+
+def release_idle_computer_use_backends(idle_seconds: Optional[float] = None, *, now: Optional[float] = None) -> int:
+    """Release every cached backend unused for more than its idle window (or ``idle_seconds`` when given).
+
+    Each backend stores its owning profile's ``computer_use.idle_release_seconds`` and profile home at
+    install time, because the background sweep runs outside any profile scope. A backend whose call lock
+    is held (an action in flight, or a caller queued on it) is busy and skipped; staleness is re-checked
+    under that lock, so a call that slipped in first wins. Teardown runs under the backend's owning
+    profile home. The next computer_use call in a released session starts a fresh cua-driver, exactly as
+    after ``release_computer_use_session``."""
+    override = None if idle_seconds is None else float(idle_seconds)
+    if override is not None and override <= 0:
+        return 0
+    now = time.monotonic() if now is None else now
+    with _backend_lock:
+        candidates = []
+        for sid, last in _backend_last_used.items():
+            if sid not in _backends:
+                continue
+            limit = _backend_idle_limits.get(sid, 0.0) if override is None else override
+            if limit > 0 and now - last > limit:
+                candidates.append((sid, _backends[sid], _backend_call_locks.get(sid), limit))
+    released = 0
+    for sid, backend, call_lock, limit in candidates:
+        if call_lock is not None and not call_lock.acquire(blocking=False):
+            continue
+        try:
+            with _backend_lock:
+                last = _backend_last_used.get(sid)
+                cur_limit = _backend_idle_limits.get(sid, 0.0) if override is None else override
+                if _backends.get(sid) is not backend or last is None or cur_limit <= 0 or now - last <= cur_limit:
+                    continue
+                home = _backend_homes.get(sid)
+                detached, _ = _detach_locked(sid)
+            if detached is None:
+                continue
+            _reset_screenshot_dedup(sid)
+            _stop_in_profile(sid, detached, home)
+            released += 1
+            logger.info("computer_use: released idle cua-driver session %s (unused > %ds)", sid or "<default>",
+                        int(limit))
+        finally:
+            if call_lock is not None:
+                call_lock.release()
+    return released
+
+
+def _idle_reaper_loop() -> None:
+    while True:
+        time.sleep(_IDLE_SWEEP_INTERVAL_SECONDS)
+        try:
+            release_idle_computer_use_backends()
+        except Exception:  # pragma: no cover - the sweep must never kill the thread
+            logger.debug("computer_use idle sweep failed", exc_info=True)
+
+
+def _ensure_idle_reaper() -> None:
+    """Start the daemon sweep on first backend install (caller holds ``_backend_lock``)."""
+    global _idle_reaper_thread
+    if _idle_reaper_thread is None or not _idle_reaper_thread.is_alive():
+        # health: allow HX012 -- process-wide janitor over every profile's sessions; binding one caller's scope would be wrong
+        _idle_reaper_thread = threading.Thread(target=_idle_reaper_loop, name="computer-use-idle-reaper",
+                                               daemon=True)
+        _idle_reaper_thread.start()
+
+
 @atexit.register
 def _shutdown_backend_atexit() -> None:
     """Stop all cached backends so cua-driver subprocesses don't outlive us. atexit only, no signal handlers: a
@@ -268,6 +384,7 @@ def _shutdown_backend_atexit() -> None:
     with _backend_lock:
         unique = {id(b): (b, _backend_call_locks.get(sid)) for sid, b in _backends.items()}
         _backends.clear(), _backend_call_locks.clear(), _backend_permission_modes.clear(), _backend_displays.clear()
+        _backend_last_used.clear(), _backend_idle_limits.clear(), _backend_homes.clear()
     with _approval_lock:
         _escalation_warned.clear()
     for backend, call_lock in unique.values():
