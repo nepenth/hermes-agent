@@ -1631,6 +1631,10 @@ platform:
     reaction:
       unauthorized: "Seul un utilisateur Matrix autorisé peut utiliser ces contrôles."
       not_requester: "Seul l'utilisateur à l'origine de cette action peut utiliser ces contrôles."
+    clarify:
+      skipped: "⏭️ Ignorée"
+      expired: "⌛ Pas de réponse"
+      cancelled: "↩️ Annulée"
   google_chat:
     clarify:
       other_button: "Autre / saisir une réponse"
