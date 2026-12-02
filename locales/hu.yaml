@@ -1434,6 +1434,10 @@ platform:
     reaction:
       unauthorized: "Ezeket a vezérlőket csak jogosult Matrix-felhasználó használhatja."
       not_requester: "Ezeket a vezérlőket csak az a felhasználó használhatja, aki a műveletet kérte."
+    clarify:
+      skipped: "⏭️ Kihagyva"
+      expired: "⌛ Nincs válasz"
+      cancelled: "↩️ Megszakítva"
   google_chat:
     clarify:
       other_button: "Egyéb / írd be a választ"
