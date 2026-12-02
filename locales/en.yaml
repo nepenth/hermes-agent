@@ -1478,6 +1478,10 @@ platform:
       not_requester: "Only the user who requested this action can use these controls."
 
 
+    clarify:
+      skipped: "⏭️ Skipped"
+      expired: "⌛ No answer"
+      cancelled: "↩️ Cancelled"
   google_chat:
     clarify:
       other_button: "Other / type answer"
