@@ -50,6 +50,7 @@ class _MatrixApprovalPrompt:
         self.expires_at = expires_at
         self.offered = tuple(offered)  # choices the card seeded; a Deny-only card offers only "deny"
         self.bot_reaction_events: dict[str, str] = {}  # emoji -> event_id
+        # Presentation state for compact / summary edits (Matrix-only).
         self.command = command or ""
         self.description = description or ""
         self.allow_permanent = allow_permanent
@@ -57,7 +58,9 @@ class _MatrixApprovalPrompt:
         self.smart_denied = smart_denied
         self.metadata = dict(metadata or {})
         self.generation: int = 0  # bumps on each presentation edit
-        self.state: str = "pending_expanded"
+        self.state: str = "pending_expanded"  # pending_expanded|pending_summarized|terminal
+        self.summary: str = ""
+        self.summary_task: object | None = None
         self.presentation_lock = asyncio.Lock()
         self.terminal_visible = False
         self.terminal_failure_notified = False
@@ -77,17 +80,16 @@ class MatrixApprovalCardsMixin:
         _retired_approval_cards: dict[str, None]
         _background_tasks: set[asyncio.Task[Any]]
         max_message_length: int
-
         async def _send_reaction_prompt(self, *args: Any, **kwargs: Any) -> SendResult: ...
         async def _claim_reaction_prompt(self, *args: Any, **kwargs: Any) -> tuple[bool, Any, Any]: ...
         async def _redact_bot_approval_reactions(self, room_id: str, prompt: Any) -> None: ...
         async def _send_invalid_reaction_feedback(self, room_id: str, target_event_id: str, text: str) -> bool: ...
-        async def edit_message(self, chat_id: str, message_id: str, content: str, *, finalize: bool = False,
-                               metadata: dict[str, Any] | None = None) -> SendResult: ...
+        async def edit_message(self, chat_id: str, message_id: str, content: str, *, finalize: bool = False, metadata: dict[str, Any] | None = None) -> SendResult: ...
 
     def _apply_pre_rendered_html(self, content: dict, metadata: dict) -> str | None:
         """One authoritative card or a definite failure; NEVER truncate its audit fallback."""
-        safe_html = _sanitize_matrix_html(str(metadata.get("matrix_formatted_body") or ""))
+        safe_html = _sanitize_matrix_html(str(metadata.get("matrix_formatted_body") or ""),
+                                          allow_collapsible=bool(metadata.get("matrix_html_collapsible")))
         if safe_html.strip():
             content.update(format="org.matrix.custom.html", formatted_body=safe_html)
         if max(len(str(content.get(key) or "")) for key in ("body", "formatted_body")) > self.max_message_length:
@@ -103,8 +105,9 @@ class MatrixApprovalCardsMixin:
             return SendResult(success=False, error="Matrix reaction card requires a request_id")
         if not self._client:
             return SendResult(success=False, error="Not connected")
-        from plugins.platforms.matrix.approval_cards import force_redact_command, format_pending_expanded
-
+        from plugins.platforms.matrix.approval_cards import (
+            force_redact_command, format_pending_expanded, load_matrix_approval_summary_config,
+        )
         choices = prompt.choices
         allow_session = "session" in choices
         allow_permanent = "always" in choices
@@ -117,7 +120,7 @@ class MatrixApprovalCardsMixin:
             allow_permanent=allow_permanent, allow_session=allow_session,
             smart_denied=prompt.smart_denied, deny_only=deny_only,
         )
-        send_meta = {**(prompt.metadata or {}), "matrix_formatted_body": html_body}
+        send_meta = {**(prompt.metadata or {}), "matrix_formatted_body": html_body, "matrix_html_collapsible": True}
 
         def _make(message_id, requester, expires_at):
             self._approval_prompt_by_session.setdefault(session_key, set()).add(message_id)
@@ -133,6 +136,9 @@ class MatrixApprovalCardsMixin:
             chat_id, text, send_meta, _make, self._approval_prompts_by_event, reactions, "approval")
         # _send_reaction_prompt registers the card; an override that does not leaves nothing to observe.
         if result.success and (stored := self._approval_prompts_by_event.get(result.message_id or "")):
+            summary_cfg = load_matrix_approval_summary_config()
+            if summary_cfg.enabled:
+                self._schedule_approval_summary(stored, summary_cfg)
             if not self._observe_approval_settle(stored):
                 # Settled before the card landed (an answer typed while it was in flight).
                 await self._settle_matrix_approval_prompt(stored, "unknown")
@@ -208,6 +214,85 @@ class MatrixApprovalCardsMixin:
         if not events:
             self._approval_prompt_by_session.pop(prompt.session_key, None)
 
+    def _cancel_approval_summary_task(self, prompt: _MatrixApprovalPrompt) -> None:
+        task = getattr(prompt, "summary_task", None)
+        if task is None:
+            return
+        if hasattr(task, "done") and not task.done():
+            task.cancel()
+        prompt.summary_task = None
+
+    def _schedule_approval_summary(self, prompt: _MatrixApprovalPrompt, summary_cfg) -> None:
+        """Fire-and-forget summary generation for a pending approval card."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _runner() -> None:
+            from plugins.platforms.matrix.approval_cards import (
+                format_pending_summarized,
+                generate_command_summary,
+            )
+
+            expected_gen = prompt.generation
+            summary = await asyncio.to_thread(
+                generate_command_summary,
+                command=prompt.command,
+                description=prompt.description,
+                provider_policy=summary_cfg.provider_policy,
+                timeout_seconds=summary_cfg.effective_timeout_seconds,
+                max_chars=summary_cfg.max_chars,
+            )
+            if not summary or prompt.resolved or prompt.generation != expected_gen:
+                return
+            if prompt.state != "pending_expanded":
+                return
+            body, html_body = format_pending_summarized(
+                command=prompt.command,
+                description=prompt.description,
+                summary=summary,
+                allow_permanent=prompt.allow_permanent,
+                allow_session=prompt.allow_session,
+                smart_denied=prompt.smart_denied,
+                deny_only=bool(prompt.offered) and "once" not in prompt.offered,
+            )
+            edit_meta = {"matrix_formatted_body": html_body, "matrix_html_collapsible": True} if html_body else None
+            async with prompt.presentation_lock:
+                if (
+                    prompt.resolved
+                    or prompt.generation != expected_gen
+                    or prompt.state != "pending_expanded"
+                ):
+                    return
+                try:
+                    result = await self.edit_message(
+                        prompt.chat_id,
+                        prompt.message_id,
+                        body,
+                        metadata=edit_meta,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("Matrix: approval summary edit failed: %s", exc, exc_info=True)
+                    return
+                if not getattr(result, "success", False):
+                    logger.warning(
+                        "Matrix: approval summary edit failed: %s",
+                        getattr(result, "error", None) or "unknown edit failure",
+                    )
+                    return
+                # Resolution may have started while the homeserver edit was in flight.
+                # The finalizer waits on this lock and will reassert terminal content.
+                if prompt.resolved or prompt.generation != expected_gen:
+                    return
+                prompt.summary = summary
+                prompt.state = "pending_summarized"
+                prompt.generation += 1
+
+        prompt.summary_task = loop.create_task(_runner())
+
     async def _finalize_matrix_approval_prompt(
         self,
         room_id: str,
@@ -224,10 +309,22 @@ class MatrixApprovalCardsMixin:
         is retained until a terminal m.replace succeeds.
         Each attempt is bounded; failed delivery remains retryable.
         """
+        task = getattr(prompt, "summary_task", None)
+        self._cancel_approval_summary_task(prompt)
+        # Await cancellation explicitly so CancelledError cannot skip terminal
+        # compaction and no summary replacement can land after the terminal one.
+        if task is not None and task is not asyncio.current_task():
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                logger.debug("Matrix: approval summary task failed during finalize: %s", exc, exc_info=True)
         from plugins.platforms.matrix.approval_cards import format_terminal_compact
 
         async with prompt.presentation_lock:
             if prompt.terminal_visible:
+                # Already compacted (e.g. watcher + reaction both fired).
                 self._forget_matrix_approval_prompt(target_event_id, prompt)
                 return
             if prompt.terminal_choice is None:
@@ -239,9 +336,10 @@ class MatrixApprovalCardsMixin:
                 command=prompt.command,
                 description=prompt.description,
                 actor=actor or "",
+                summary=getattr(prompt, "summary", "") or "",
             )
-            edit_meta = {"matrix_formatted_body": html_body} if html_body else None
-            last_error: Any = None
+            edit_meta = {"matrix_formatted_body": html_body, "matrix_html_collapsible": True} if html_body else None
+            last_error = None
             for attempt in range(1, max(1, int(max_attempts)) + 1):
                 try:
                     result = await self.edit_message(
@@ -278,6 +376,8 @@ class MatrixApprovalCardsMixin:
                     )
                 if attempt < max_attempts:
                     await asyncio.sleep(min(0.5 * attempt, 2.0))
+            # A separate notice cannot replace the authoritative card. Keep
+            # retrying the replacement without flooding the room with notices.
             logger.error(
                 "Matrix: terminal approval edit exhausted retries for %s: %s",
                 target_event_id,
@@ -299,8 +399,8 @@ class MatrixApprovalCardsMixin:
     def _observe_approval_settle(self, prompt: _MatrixApprovalPrompt) -> bool:
         """Compact the card when its core request settles by any path other than this card's reaction:
         typed ``/approve``/``/deny``, the session ending, or the timeout. Event-driven through
-        ``observe_gateway_settle`` (no polling). On ``timeout`` the shared timeout notice edits the
-        card to the timed-out body, so only the reactions are withdrawn."""
+        ``observe_gateway_settle`` (no polling). On ``timeout`` the shared timeout notice (foreground turn
+        or ``/background`` task) edits the card to the timed-out body, so only the reactions are withdrawn."""
         request_id = prompt.request_id
         if not request_id:
             return False
@@ -324,6 +424,7 @@ class MatrixApprovalCardsMixin:
         await self._redact_bot_approval_reactions(prompt.chat_id, prompt)
         if reason not in ("resolved", "session_closed", "interrupted"):
             # timeout: the shared timeout notice rewrites the card; unknown: claim nothing about the outcome.
+            self._cancel_approval_summary_task(prompt)
             self._forget_matrix_approval_prompt(prompt.message_id, prompt)
             return
         choice = "resolved" if reason == "resolved" else "withdrawn"

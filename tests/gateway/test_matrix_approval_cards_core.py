@@ -1,7 +1,7 @@
 """Matrix approval cards against the real core approval contracts: Deny-only requests and approvers."""
 
 import types
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -43,6 +43,10 @@ def _reaction(target, key, sender="@user:example.org"):
 _reaction.n = 0
 
 
+_NO_SUMMARY = patch("plugins.platforms.matrix.approval_cards.load_matrix_approval_summary_config",
+                    return_value=types.SimpleNamespace(enabled=False))
+
+
 @pytest.mark.asyncio
 async def test_card_that_shows_whole_command_lifts_deny_only_and_reaction_approves(monkeypatch):
     """Every core request is born Deny-only; the card (base send_exec_approval) lifts it, so ✅ approves."""
@@ -53,8 +57,9 @@ async def test_card_that_shows_whole_command_lifts_deny_only_and_reaction_approv
     entry = _pending("sess-lift", "rm -rf /tmp/lift")
     try:
         assert entry.card_deny_only is True
-        result = await adapter.send_exec_approval(chat_id="!room:example.org", command="rm -rf /tmp/lift",
-                                                  session_key="sess-lift", request_id=entry.data["request_id"])
+        with _NO_SUMMARY:
+            result = await adapter.send_exec_approval(chat_id="!room:example.org", command="rm -rf /tmp/lift",
+                                                      session_key="sess-lift", request_id=entry.data["request_id"])
         assert result.success is True
         assert entry.card_deny_only is False
         await adapter._on_reaction(_reaction("$card", "✅"))
@@ -75,8 +80,9 @@ async def test_deny_only_request_gets_a_deny_only_card(monkeypatch):
     command = "echo ```" + " x" * 1500
     entry = _pending("sess-deny-only", command)
     try:
-        result = await adapter.send_exec_approval(chat_id="!room:example.org", command=command,
-                                                  session_key="sess-deny-only", request_id=entry.data["request_id"])
+        with _NO_SUMMARY:
+            result = await adapter.send_exec_approval(chat_id="!room:example.org", command=command,
+                                                      session_key="sess-deny-only", request_id=entry.data["request_id"])
         assert result.success is True
         assert entry.card_deny_only is True
         body = adapter.send.await_args.args[1]
@@ -103,8 +109,9 @@ async def test_narrowed_approvers_refuse_another_members_reaction(monkeypatch):
     entry = _pending("sess-approvers", "rm -rf /tmp/owned", requester_id="@user:example.org",
                      requester_name="user", approvers=[])
     try:
-        await adapter.send_exec_approval(chat_id="!room:example.org", command="rm -rf /tmp/owned",
-                                         session_key="sess-approvers", request_id=entry.data["request_id"])
+        with _NO_SUMMARY:
+            await adapter.send_exec_approval(chat_id="!room:example.org", command="rm -rf /tmp/owned",
+                                             session_key="sess-approvers", request_id=entry.data["request_id"])
         adapter.send.reset_mock()
         await adapter._on_reaction(_reaction("$card", "✅", sender="@other:example.org"))
         assert (entry.result, entry.event.is_set()) == (None, False)
@@ -129,11 +136,12 @@ async def test_approvers_only_allows_independent_approver_and_refuses_silently(m
     entry = _pending("sess-list-only", "rm -rf /tmp/peer", requester_id="@bot-peer:example.org",
                      requester_name="peer", approvers=["@approver:example.org"], approvers_only=True)
     try:
-        await adapter.send_exec_approval(
-            chat_id="!room:example.org", command="rm -rf /tmp/peer",
-            session_key="sess-list-only", request_id=entry.data["request_id"],
-            metadata={"requester_user_id": "@bot-peer:example.org"},
-        )
+        with _NO_SUMMARY:
+            await adapter.send_exec_approval(
+                chat_id="!room:example.org", command="rm -rf /tmp/peer",
+                session_key="sess-list-only", request_id=entry.data["request_id"],
+                metadata={"requester_user_id": "@bot-peer:example.org"},
+            )
         adapter.send.reset_mock()
         # Non-approver (even the requester) is refused silently — no room message posted.
         await adapter._on_reaction(_reaction("$card", "✅", sender="@bot-peer:example.org"))
