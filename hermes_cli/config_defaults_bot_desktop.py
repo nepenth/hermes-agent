@@ -1,4 +1,4 @@
-"""Default configuration for Bot Desktop placement and lifecycle."""
+"""Default configuration for Bot Desktop and its profile-scoped handoff viewer."""
 
 BOT_DESKTOP_DEFAULTS = {
     # Headless Xfce screen per profile on the gateway host, streamed to Hermes Desktop where a human can
@@ -27,4 +27,16 @@ BOT_DESKTOP_DEFAULTS = {
     # Sandbox images need the desktop stack: nousresearch/hermes-sandbox:desktop.
     "placement": "auto",
     "ssh": {"host": "", "user": "", "port": 22, "key": "", "display": 20},
+    # Browser handoff is disabled until a browser-facing URL is configured. The viewer server should be
+    # reachable only through an authenticated LAN/VPN reverse proxy.
+    "handoff": {
+        "public_url": "",  # Browser-facing base URL for this profile; empty disables handoff links.
+        "bind_host": "127.0.0.1",  # Interface for `hermes computer-use handoff-serve`.
+        "port": 8650,
+        "allowed_clients": [],  # Source IPs/CIDRs; empty permits loopback only.
+        "allowed_origins": [],  # Exact browser Origins; empty requires same-origin.
+        "novnc_dir": "/usr/share/novnc",  # noVNC static install root; Debian/Ubuntu package path.
+        "link_ttl_seconds": 600,  # Time to first open; link tokens are single-use.
+        "session_max_seconds": 1800,  # Default upper bound for a viewer session.
+    },
 }
