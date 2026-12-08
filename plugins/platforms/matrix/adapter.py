@@ -1326,8 +1326,11 @@ class MatrixAdapter(MatrixApprovalCardsMixin, MatrixClarifyCardsMixin, BasePlatf
     async def stop_typing(self, chat_id: str) -> None:
         await self._set_typing(chat_id, 0)
 
-    async def edit_message(self, chat_id: str, message_id: str, content: str, *, finalize: bool = False,
-                           metadata: Optional[dict[str, Any]] = None) -> SendResult:
+    async def edit_message(
+        self, chat_id: str, message_id: str, content: str, *, finalize: bool = False,
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> SendResult:
+        """Replace a message, returning its original root ID rather than the edit event ID."""
         formatted = self.format_message(content)
         new_content = self._build_text_message_content(formatted)
         if metadata is not None and "matrix_formatted_body" in metadata:
@@ -1340,7 +1343,9 @@ class MatrixAdapter(MatrixApprovalCardsMixin, MatrixClarifyCardsMixin, BasePlatf
             msg_content["m.mentions"] = new_content["m.mentions"]
         if "formatted_body" in new_content:
             msg_content["format"] = "org.matrix.custom.html"
-            msg_content["formatted_body"] = f'* {new_content["formatted_body"]}'
+            # Only the Tool activity producer opts out; generic rich/approval edits retain "* ".
+            prefix = "" if metadata and metadata.get("matrix_formatted_body_unprefixed") is True else "* "
+            msg_content["formatted_body"] = prefix + new_content["formatted_body"]
         msg_content["m.relates_to"] = {"rel_type": "m.replace", "event_id": message_id}
         if _content_bytes(msg_content) > _MAX_CONTENT_BYTES:
             # The top-level copy is only the fallback for clients without edit support (edit-aware
@@ -1356,7 +1361,11 @@ class MatrixAdapter(MatrixApprovalCardsMixin, MatrixClarifyCardsMixin, BasePlatf
             # JSON escaping grows a character at most sixfold (\u00XX).
             fallback = formatted.encode("utf-8")[: max(0, room // 6)].decode("utf-8", "ignore")
             msg_content["body"] = f"* {fallback}…"
-        return await self._send_content_event(chat_id, msg_content)
+        result = await self._send_content_event(chat_id, msg_content)
+        if result.success:
+            result.raw_response = {"replacement_event_id": result.message_id}
+            result.message_id = str(message_id)
+        return result
 
     async def send_image(
         self, chat_id: str, image_url: str, caption: Optional[str] = None, reply_to: Optional[str] = None,
@@ -3145,7 +3154,10 @@ def register(ctx) -> None:
         ensure_deps_fn=ensure_matrix_deps, is_connected=_is_connected,
         required_env=["MATRIX_HOMESERVER", "MATRIX_ACCESS_TOKEN"], install_hint="hermes pm install --extra matrix",
         extra_names_fn=_extra_names, setup_fn=interactive_setup, apply_yaml_config_fn=_apply_yaml_config,
-        cron_deliver_env_var="MATRIX_HOME_ROOM", allow_update_command=True, display_tier="medium",
+        cron_deliver_env_var="MATRIX_HOME_ROOM", allow_update_command=True,
+        # Tool activity persists as one m.replace pane, so the high tier (tool_progress: all) is the
+        # default. Opt out with tool_progress: off. streaming stays None (follows top level).
+        display_tier="high",
         standalone_sender_fn=_standalone_send, max_message_length=DEFAULT_MAX_MESSAGE_LENGTH, emoji="🔐",
         platform_hint=PLATFORM_HINT,
         env_overrides=gateway_env.ENV_OVERRIDES,
