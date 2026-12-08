@@ -342,7 +342,7 @@ platforms:
       catch_up_window_seconds: 3600
 ```
 
-On restart, a saved per-agent sync cursor makes the newest 20 old messages per room within the window eligible, up to 100 overall; normal room, ignore-pattern, and mention rules still apply. The first start has no saved cursor and does not replay history. Catch-up excludes your account's own messages, events older than the saved checkpoint (with a 5-second tolerance), and rooms whose state or timeline contains your account's join or rejoin at or after that bound. Display-name or avatar changes with a previous membership of `join` do not count; without previous membership, a join is treated as real and the room is skipped (lossy, safe direction).
+On restart, a saved per-profile sync cursor makes the newest 20 old messages per room within the window eligible, up to 100 overall; normal room, ignore-pattern, and mention rules still apply. The first start has no saved cursor and does not replay history. Catch-up excludes your account's own messages, events older than the saved checkpoint (with a 5-second tolerance), and rooms whose state or timeline contains your account's join or rejoin at or after that bound. Display-name or avatar changes with a previous membership of `join` do not count; without previous membership, a join is treated as real and the room is skipped (lossy, safe direction).
 
 Limited timelines after long downtime are logged; their gaps are not recovered. The cursor is saved before dispatch: a crash mid-batch loses messages rather than duplicating them. Only the gateway reads or advances the cursor: a cron delivery or `hermes send` while the gateway is stopped leaves the offline messages for the gateway's next start. If the homeserver rate-limits the catch-up sync, Hermes backs off and retries; when the limit outlasts that, the connect fails with the cursor kept and the gateway's reconnect retries it. See also Telegram's [drop_pending_on_cold_boot](./telegram.md) and Discord's [missed_message_backfill](./discord.md).
 
@@ -392,7 +392,7 @@ E2EE requires the `mautrix` library with encryption extras (the `[matrix-e2ee]` 
 hermes pm install --extra matrix-e2ee
 ```
 
-With E2EE set to `optional` or `required` (`MATRIX_E2EE_MODE`, or the agent's `platforms.matrix.e2ee_mode` in `config.yaml`), the gateway also installs it when the adapter connects, and `hermes update` adds it, both judged by the same E2EE mode the adapter connects with. The `[matrix]` extra on its own is the plain client: it never resolves `python-olm`, so an E2EE-off deployment installs no crypto dependency and needs no C++ toolchain. `python-olm` ships wheels only for Linux on Python 3.11/3.12; elsewhere it compiles the bundled libolm, which needs `cmake` and a C++ compiler.
+With E2EE set to `optional` or `required` (`MATRIX_E2EE_MODE`, or the profile's `platforms.matrix.e2ee_mode` in `config.yaml`), the gateway also installs it when the adapter connects, and `hermes update` adds it, both judged by the same E2EE mode the adapter connects with. The `[matrix]` extra on its own is the plain client: it never resolves `python-olm`, so an E2EE-off deployment installs no crypto dependency and needs no C++ toolchain. `python-olm` ships wheels only for Linux on Python 3.11/3.12; elsewhere it compiles the bundled libolm, which needs `cmake` and a C++ compiler.
 
 You also need `libolm` installed on your system:
 
@@ -932,3 +932,16 @@ For more information on securing your Hermes Agent deployment, see the [Security
 - **Auto-join**: The bot automatically accepts room invites and joins. It starts responding immediately after joining.
 - **Media support**: Hermes can send and receive images, audio, video, and file attachments. Media is uploaded to your homeserver using the Matrix content repository API.
 - **Native voice messages (MSC3245)**: The Matrix adapter automatically tags outgoing voice messages with the `org.matrix.msc3245.voice` flag. This means TTS responses and voice audio are rendered as **native voice bubbles** in Element and other clients that support MSC3245, rather than as generic audio file attachments. Incoming voice messages with the MSC3245 flag are also correctly identified and routed to speech-to-text transcription. No configuration is needed — this works automatically. An audio file attached with a `MEDIA:` tag (an `.mp3`/`.wav` the agent produced, not marked `[[audio_as_voice]]`) is sent as a plain `m.audio` attachment in its original format instead of a voice bubble.
+
+## Exec approval cards
+
+Dangerous-command approvals on Matrix use standard `m.room.message` text/HTML plus reactions (`✅` once / `🌀` session / `♾️` always / `❌` deny) and the typed `!approve` / `!deny` commands.
+
+- The card first shows the force-redacted command in full.
+- An optional advisory summary can collapse the command into an HTML `<details>` block; the full command stays in the plain-text fallback for audit.
+- Each card answers exactly one request: a reaction resolves that card's request, never the oldest pending one, so concurrent approvals in one room cannot cross-wire.
+- Who may react follows `approvals.approvers` (default: any admitted member). A card whose command could not be shown in full offers only `❌` deny.
+- When the request settles via a typed `!approve`/`!deny` or session end, the card's reactions are withdrawn and the card is replaced (`m.replace`) with a compact outcome; on timeout, the shared timeout notice edits the card in place and the adapter withdraws its reactions.
+- Approvals raised by `/background` tasks are posted to the room the task was started from and can be answered there like any other approval, including after the foreground turn ends.
+
+Summary routing can be disabled or constrained (including local-only) via the Matrix approval summary config.
