@@ -941,3 +941,12 @@ Dangerous-command approvals on Matrix use standard `m.room.message` text/HTML pl
 - Each card answers exactly one request: a reaction resolves that card's request, never the oldest pending one, so concurrent approvals in one room cannot cross-wire.
 - Who may react follows `approvals.approvers` (default: any admitted member). A card whose command could not be shown in full offers only `❌` deny.
 - When the request settles via a typed `!approve`/`!deny` or session end, the card's reactions are withdrawn and the card is replaced (`m.replace`) with a compact outcome; on timeout, the shared timeout notice edits the card in place and the adapter withdraws its reactions.
+
+## Question cards
+
+When the agent asks a clarifying question, Matrix posts it as a question card: the same plain-text prompt as before (so any client works), a compact HTML rendering, and a structured `org.hermes.clarify` content key that clients can use to draw native controls.
+
+- Single-choice questions get one keycap reaction per option (`1️⃣`–`4️⃣`); every card also gets `⏭️` to skip. Multiple-choice and open-ended questions get only `⏭️`.
+- Replying to the card answers it the same way a typed answer does: a number, several numbers (`1, 3`) for multiple choice, the option text, `skip`, or your own answer. A plain message that is not a reply still works.
+- Who may answer by reaction or reply follows `approvals.approvers`, as for typed answers and approval cards (default: any admitted member; narrowed: the person who asked, listed approvers and admins). A refused reaction gets a short notice naming who can answer; a refused reply is handled like a typed answer.
+- Once answered, skipped, timed out or cancelled, the card is replaced (`m.replace`) with the question and its outcome (long free-text answers are shortened on the card), and the bot's reactions are withdrawn. A reaction on a card that no longer takes answers gets a short notice.
