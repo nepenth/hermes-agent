@@ -346,3 +346,79 @@ async def test_pane_re_resolves_adapter_and_edits_same_root_after_swap(caplog):
     assert edit["metadata"]["matrix_formatted_body_unprefixed"] is True
     await pane.close()
     assert pane.closed and not second.sends and len(first.sends) == 1
+
+
+@pytest.mark.asyncio
+async def test_interleaved_activity_and_commentary_share_one_root_in_order():
+    adapter = _PaneAdapter()
+    pane = MatrixActivityPane(adapter=adapter, chat_id="!room:example", reply_to="$user")
+
+    await pane.append("Checking the cron backlog first.")
+    assert len(adapter.sends) == 1
+    assert adapter.sends[0]["content"] == "💬 Commentary (1 update)"
+    assert "<li>💬 Checking the cron backlog first.</li>" in adapter.sends[0]["metadata"]["matrix_formatted_body"]
+
+    await pane.append_activity("💻 terminal: ls")
+    assert len(adapter.sends) == 1
+    assert len(adapter.edits) == 1
+    assert adapter.edits[-1]["message_id"] == "$root"
+    assert adapter.edits[-1]["content"] == "🛠 Activity (1 tool · 1 note)"
+
+    await pane.append("Found the stale jobs.\nCounting records now.")
+    await pane.append_activity("📖 read_file: config.yaml")
+    await pane.replace_activity("📖 read_file: config.yaml", "📖 read_file: config.yaml (×2)")
+    await pane.set_footer("⏳ Working (1m)...")
+    assert adapter.edits[-1]["content"] == "🛠 Activity (2 tools · 2 notes) · ⏳ Working (1m)..."
+
+    await pane.close()
+    final_edit = adapter.edits[-1]
+    assert len(adapter.sends) == 1
+    assert final_edit["content"] == "🛠 Activity (2 tools · 2 notes)"
+    html = final_edit["metadata"]["matrix_formatted_body"]
+    assert html.startswith("<details><summary><strong>🛠 Activity (2 tools · 2 notes)</strong></summary><ol>")
+    assert (
+        "<li>💬 Checking the cron backlog first.</li>"
+        "<li>💻 terminal: ls</li>"
+        "<li>💬 Found the stale jobs.<br>Counting records now.</li>"
+        "<li>📖 read_file: config.yaml (×2)</li>"
+    ) in html
+    assert pane.activity_lines == ["💻 terminal: ls", "📖 read_file: config.yaml (×2)"]
+    assert pane.commentary_items == ["Checking the cron backlog first.", "Found the stale jobs.\nCounting records now."]
+
+
+@pytest.mark.asyncio
+async def test_bind_turn_wiring_unifies_or_isolates_panes_by_config():
+    from gateway.matrix_commentary_pane import MatrixCommentaryPane
+    from gateway.run_turn import GatewayTurnMixin
+    from gateway.session import SessionSource
+
+    adapter = SimpleNamespace(name="matrix")
+    source = SessionSource(platform=Platform.MATRIX, chat_id="!room:example.org", user_id="@user:example.org")
+    host = SimpleNamespace(
+        _delivery_adapter_for=lambda _source: adapter,
+        _run_agent_progress_threading=lambda *_a, **_k: ({"thread_id": "$t"}, "$reply", None),
+        hooks=object(),
+    )
+    turn_runner = SimpleNamespace(
+        _step_callback_sync=object(),
+        _event_callback_sync=object(),
+        _status_callback_sync=object(),
+    )
+
+    # Both enabled -> single shared interleaved pane.
+    both_ctx = TurnContext(source=source, tool_progress_enabled=True, interim_assistant_messages_enabled=True)
+    GatewayTurnMixin._run_agent_bind_turn_wiring(host, both_ctx, turn_runner, source, "$e1", False)
+    assert isinstance(both_ctx.matrix_activity_pane, MatrixActivityPane)
+    assert both_ctx.matrix_commentary_pane is both_ctx.matrix_activity_pane
+
+    # Commentary disabled -> tool activity only, commentary pane stays None.
+    tools_only_ctx = TurnContext(source=source, tool_progress_enabled=True, interim_assistant_messages_enabled=False)
+    GatewayTurnMixin._run_agent_bind_turn_wiring(host, tools_only_ctx, turn_runner, source, "$e2", False)
+    assert isinstance(tools_only_ctx.matrix_activity_pane, MatrixActivityPane)
+    assert tools_only_ctx.matrix_commentary_pane is None
+
+    # Tool progress disabled -> commentary-only pane still works independently.
+    commentary_only_ctx = TurnContext(source=source, tool_progress_enabled=False, interim_assistant_messages_enabled=True)
+    GatewayTurnMixin._run_agent_bind_turn_wiring(host, commentary_only_ctx, turn_runner, source, "$e3", False)
+    assert commentary_only_ctx.matrix_activity_pane is None
+    assert isinstance(commentary_only_ctx.matrix_commentary_pane, MatrixCommentaryPane)

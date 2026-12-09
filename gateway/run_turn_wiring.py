@@ -83,7 +83,10 @@ class GatewayTurnWiringMixin:
             root_id = turn_ctx.matrix_activity_pane.root_event_id
             if turn_ctx._cleanup_progress and root_id and root_id not in turn_ctx._cleanup_msg_ids:
                 turn_ctx._cleanup_msg_ids.append(root_id)
-        if turn_ctx.matrix_commentary_pane is not None:
+        if (
+            turn_ctx.matrix_commentary_pane is not None
+            and turn_ctx.matrix_commentary_pane is not turn_ctx.matrix_activity_pane
+        ):
             await turn_ctx.matrix_commentary_pane.close()
 
     def _run_agent_bind_turn_wiring(
@@ -106,11 +109,16 @@ class GatewayTurnWiringMixin:
                     reply_to=turn_ctx._progress_reply_to, metadata=turn_ctx._progress_metadata,
                 )
             if turn_ctx.interim_assistant_messages_enabled:
-                from gateway.matrix_commentary_pane import MatrixCommentaryPane
-                turn_ctx.matrix_commentary_pane = MatrixCommentaryPane(
-                    resolve_adapter=lambda: self._delivery_adapter_for(source), chat_id=source.chat_id,
-                    reply_to=turn_ctx._progress_reply_to, metadata=turn_ctx._progress_metadata,
-                )
+                if turn_ctx.matrix_activity_pane is not None:
+                    # Interleave tool activity and commentary into one sticky Matrix pane
+                    # when both are enabled; disabling either config toggle still works cleanly.
+                    turn_ctx.matrix_commentary_pane = turn_ctx.matrix_activity_pane
+                else:
+                    from gateway.matrix_commentary_pane import MatrixCommentaryPane
+                    turn_ctx.matrix_commentary_pane = MatrixCommentaryPane(
+                        resolve_adapter=lambda: self._delivery_adapter_for(source), chat_id=source.chat_id,
+                        reply_to=turn_ctx._progress_reply_to, metadata=turn_ctx._progress_metadata,
+                    )
         # Bridges: sync step/event/status callbacks → async hooks.emit and adapter.send.
         turn_ctx._loop_for_step = asyncio.get_running_loop()
         turn_ctx._hooks_ref = self.hooks
