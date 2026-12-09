@@ -367,8 +367,19 @@ async def test_interleaved_activity_and_commentary_share_one_root_in_order():
     await pane.append("Found the stale jobs.\nCounting records now.")
     await pane.append_activity("📖 read_file: config.yaml")
     await pane.replace_activity("📖 read_file: config.yaml", "📖 read_file: config.yaml (×2)")
-    await pane.set_footer("⏳ Working (1m)...")
-    assert adapter.edits[-1]["content"] == "🛠 Activity (2 tools · 2 notes) · ⏳ Working (1m)..."
+    await pane.set_footer("⏳ Working — 10 min — iteration 7/90, terminal")
+    assert adapter.edits[-1]["content"] == (
+        "🛠 Activity (2 tools · 2 notes)\n"
+        "⏳ Working — 10 min\n"
+        "Iteration 7/90 · terminal"
+    )
+    assert adapter.edits[-1]["metadata"]["matrix_formatted_body"].startswith(
+        "<details><summary>"
+        "<strong>🛠 Activity (2 tools · 2 notes)</strong>"
+        "<br>⏳ Working — 10 min"
+        "<br>Iteration 7/90 · terminal"
+        "</summary><ol>"
+    )
 
     await pane.close()
     final_edit = adapter.edits[-1]

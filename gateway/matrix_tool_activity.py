@@ -42,6 +42,37 @@ def _format_commentary_item(text: str) -> str:
     return "<li>💬 " + "<br>".join(_html.escape(p) for p in parts) + "</li>"
 
 
+def _capitalize_leading(text: str) -> str:
+    return text[0].upper() + text[1:] if text else text
+
+
+def _format_footer_lines(footer: str | None) -> list[str]:
+    """Break a heartbeat footer into compact stacked lines below the summary title.
+
+    Example: ``⏳ Working — 10 min — iteration 7/90, terminal`` becomes:
+    ``["⏳ Working — 10 min", "Iteration 7/90 · terminal"]``.
+    """
+    raw = str(footer or "").strip()
+    if not raw:
+        return []
+    if "\n" in raw:
+        return [line.strip() for line in raw.splitlines() if line.strip()]
+    parts = [p.strip() for p in re.split(r"\s+(?:—|--)\s+", raw) if p.strip()]
+    if len(parts) >= 3:
+        detail = _capitalize_leading(" — ".join(parts[2:]))
+        if detail.startswith("Iteration "):
+            detail = detail.replace(", ", " · ", 1)
+        return [f"{parts[0]} — {parts[1]}", detail]
+    if len(parts) == 2:
+        if parts[1][:1].isdigit():
+            return [f"{parts[0]} — {parts[1]}"]
+        detail = _capitalize_leading(parts[1])
+        if detail.startswith("Iteration "):
+            detail = detail.replace(", ", " · ", 1)
+        return [parts[0], detail]
+    return [raw]
+
+
 def matrix_activity_bodies(
     entries: Sequence[tuple[str, str] | str] | Iterable[tuple[str, str] | str],
     footer: str | None = None,
@@ -84,7 +115,7 @@ def matrix_activity_bodies(
             _, removed_size = items.popleft()
             items_size -= removed_size
 
-    footer_text = str(footer or "").strip() or None
+    footer_lines = _format_footer_lines(footer)
     total = n_tools + n_notes
     if n_tools and n_notes:
         tool_label = f"{n_tools} tool{'s' if n_tools != 1 else ''}"
@@ -97,7 +128,10 @@ def matrix_activity_bodies(
     else:
         title = "🛠 Tool activity"
 
-    body = f"{title} · {footer_text}" if footer_text else title
+    body = "\n".join([title, *footer_lines]) if footer_lines else title
+    summary_html = f"<strong>{_html.escape(title)}</strong>"
+    if footer_lines:
+        summary_html += "<br>" + "<br>".join(_html.escape(line) for line in footer_lines)
     inner_parts: list[str] = []
     if items:
         if len(items) < total:
@@ -105,7 +139,7 @@ def matrix_activity_bodies(
         html_items = "".join(item for item, _ in items)
         inner_parts.append(f"<ol>{html_items}</ol>")
     formatted_body = (
-        f"<details><summary><strong>{_html.escape(body)}</strong></summary>"
+        f"<details><summary>{summary_html}</summary>"
         + "".join(inner_parts)
         + "</details>"
     )
